@@ -1,0 +1,51 @@
+{
+	"name": "zarrita-pcodec",
+	"version": "0.1.0",
+	"description": "pcodec codec (numcodecs.pcodec) for zarrita.js",
+	"license": "MIT",
+	"author": "CatalystNeuro",
+	"type": "module",
+	"sideEffects": false,
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/catalystneuro/zarrita-pcodec.git"
+	},
+	"keywords": [
+		"zarr",
+		"zarrita",
+		"pcodec",
+		"compression",
+		"codec",
+		"webassembly"
+	],
+	"files": [
+		"dist/",
+		"THIRD_PARTY_LICENSES"
+	],
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js"
+		}
+	},
+	"scripts": {
+		"build": "rm -rf dist && tsc -p tsconfig.build.json",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"lint": "biome ci .",
+		"format": "biome check --write .",
+		"prepack": "npm run build"
+	},
+	"peerDependencies": {
+		"zarrita": ">=0.7.7 <0.8.0"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.12",
+		"@types/node": "^26.6.12",
+		"@zarrita/storage": "^0.2.1",
+		"publint": "^0.3.25",
+		"typescript": "^7.1.2",
+		"vitest": "^5.1.2",
+		"zarrita": "^0.7.8"
+	}
+}
