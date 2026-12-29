@@ -4,10 +4,8 @@
 
 ## Installation
 
-The package is not on npm yet. Until it is, install it from GitHub:
-
 ```bash
-npm install zarrita github:catalystneuro/zarrita-pcodec
+npm install zarrita zarrita-pcodec
 ```
 
 ## Usage
