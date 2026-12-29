@@ -34,7 +34,7 @@
 		"test": "vitest run",
 		"lint": "biome ci .",
 		"format": "biome check --write .",
-		"prepack": "npm run build"
+		"prepare": "npm run build"
 	},
 	"peerDependencies": {
 		"zarrita": ">=0.7.7 <0.8.0"
