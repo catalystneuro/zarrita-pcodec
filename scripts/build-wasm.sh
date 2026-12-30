@@ -3,15 +3,21 @@
 # Needs a Rust toolchain with the wasm32-unknown-unknown target:
 #   rustup target add wasm32-unknown-unknown
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 CRATE="$ROOT/wasm"
 OUT="${OUT:-$ROOT/src/pcodec-wasm.ts}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$CRATE/target}"
 
+# The remaps below compare text, so the paths must be the ones rustc sees: absolute, without
+# ".." or symbolic links.
+mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+CARGO_HOME="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)"
+export CARGO_HOME
+
 # SIMD (Chrome 91+, Firefox 89+, Safari 16.4+, Node 16.4+) makes decoding about 15% faster. The
 # remaps keep this machine's paths out of the module, so the same toolchain gives the same bytes.
 export RUSTFLAGS="-C target-feature=+simd128 \
-	--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo \
+	--remap-path-prefix=$CARGO_HOME=/cargo \
 	--remap-path-prefix=$(rustc --print sysroot)=/rust \
 	--remap-path-prefix=$CRATE=/crate"
 (cd "$CRATE" && cargo build --locked --release --target wasm32-unknown-unknown --target-dir "$TARGET_DIR")

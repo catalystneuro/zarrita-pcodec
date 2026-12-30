@@ -22,3 +22,16 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npx publint
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv run scripts/check-python.py
+
+  # The WebAssembly module in src/pcodec-wasm.ts must be what the Rust source builds to. This runs
+  # on macOS on Apple silicon, the platform the module is built on.
+  wasm:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+        working-directory: wasm
+      - run: scripts/build-wasm.sh
+      - run: git diff --exit-code src/pcodec-wasm.ts
