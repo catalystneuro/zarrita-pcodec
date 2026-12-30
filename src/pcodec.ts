@@ -92,12 +92,117 @@ export type PcodecConfig = {
 
 const DEFAULT_LEVEL = 8;
 const DEFAULT_MAX_PAGE_N = 262144;
+const MAX_LEVEL = 12;
+const MAX_DELTA_ORDER = 7;
+const MAX_U32 = 2 ** 32 - 1;
+
+/** The most bytes one WebAssembly allocation can hold (`isize::MAX` in 32-bit Rust). */
+const MAX_WASM_BYTES = 2 ** 31 - 1;
+
+function checkInteger(
+	field: string,
+	value: unknown,
+	min: number,
+	max: number,
+): number {
+	if (!Number.isInteger(value) || Number(value) < min || Number(value) > max) {
+		throw new InvalidMetadataError(
+			`pcodec: ${field} must be an integer from ${min} to ${max}, got ${JSON.stringify(value)}`,
+		);
+	}
+	return value as number;
+}
+
+function checkOption<T>(
+	field: string,
+	value: unknown,
+	options: Record<string, T>,
+): T {
+	// own properties only: "constructor" is not an option
+	if (typeof value !== "string" || !Object.keys(options).includes(value)) {
+		throw new InvalidMetadataError(
+			`pcodec: unsupported ${field} ${JSON.stringify(value)} (supported: ${Object.keys(options).join(", ")})`,
+		);
+	}
+	return options[value];
+}
+
+/**
+ * Checks the options for writing and translates them for the WebAssembly module. The rules are
+ * those of numcodecs.PCodec, so zarr-python can write to the arrays this codec wrote (except
+ * 8-bit ones, which numcodecs does not compress).
+ */
+function getWriteOptions(config: PcodecConfig) {
+	let level = checkInteger(
+		"level",
+		config.level ?? DEFAULT_LEVEL,
+		0,
+		MAX_LEVEL,
+	);
+	let mode = checkOption("mode_spec", config.mode_spec ?? "auto", MODE_CODES);
+	let delta = checkOption(
+		"delta_spec",
+		config.delta_spec ?? "auto",
+		DELTA_CODES,
+	);
+	checkOption("paging_spec", config.paging_spec ?? "equal_pages_up_to", {
+		equal_pages_up_to: true,
+	});
+	let maxPageN = checkInteger(
+		"equal_pages_up_to",
+		config.equal_pages_up_to ?? DEFAULT_MAX_PAGE_N,
+		1,
+		MAX_U32,
+	);
+	let order = config.delta_encoding_order ?? null;
+	if (order === null) {
+		if (delta === DELTA_CODES.try_consecutive) {
+			throw new InvalidMetadataError(
+				"pcodec: delta_spec 'try_consecutive' needs a delta_encoding_order",
+			);
+		}
+		return { level, mode, delta, deltaOrder: 0, maxPageN };
+	}
+	let deltaOrder = checkInteger(
+		"delta_encoding_order",
+		order,
+		0,
+		MAX_DELTA_ORDER,
+	);
+	// numcodecs: an explicit order with delta_spec "auto" means try_consecutive (backwards compatibility)
+	if (delta !== DELTA_CODES.auto && delta !== DELTA_CODES.try_consecutive) {
+		throw new InvalidMetadataError(
+			"pcodec: delta_encoding_order can only be set for delta_spec 'try_consecutive'",
+		);
+	}
+	return {
+		level,
+		mode,
+		delta: DELTA_CODES.try_consecutive,
+		deltaOrder,
+		maxPageN,
+	};
+}
+
+/** Whether the strides describe values packed without gaps, in any order of the axes. */
+function isPacked(shape: readonly number[], stride: readonly number[]) {
+	let axes = shape
+		.map((size, i) => ({ size, stride: stride[i] }))
+		.filter(({ size }) => size !== 1)
+		.sort((a, b) => a.stride - b.stride);
+	let step = 1;
+	for (let axis of axes) {
+		if (axis.stride !== step) return false;
+		step *= axis.size;
+	}
+	return true;
+}
 
 type PcodecExports = {
 	memory: WebAssembly.Memory;
 	alloc(len: number): number;
 	dealloc(ptr: number, len: number): void;
-	decompress(dtype: number, ptr: number, len: number): number;
+	decompress(dtype: number, ptr: number, len: number, n: number): number;
 	compress(
 		dtype: number,
 		level: number,
@@ -151,15 +256,22 @@ function call(
 	input: Uint8Array,
 	fn: (ptr: number, len: number) => number,
 ): Uint8Array {
-	let ptr = wasm.alloc(input.byteLength);
+	// `>>> 0`: WebAssembly returns signed integers, and addresses can be above 2 GiB
+	let ptr =
+		input.byteLength <= MAX_WASM_BYTES ? wasm.alloc(input.byteLength) >>> 0 : 0;
+	if (ptr === 0) {
+		throw new Error(
+			`pcodec: cannot allocate ${input.byteLength} bytes of WebAssembly memory`,
+		);
+	}
 	try {
 		new Uint8Array(wasm.memory.buffer, ptr, input.byteLength).set(input);
 		let status = fn(ptr, input.byteLength);
 		// read only after the call: the module's memory may have grown
 		let result = new Uint8Array(
 			wasm.memory.buffer,
-			wasm.result_ptr(),
-			wasm.result_len(),
+			wasm.result_ptr() >>> 0,
+			wasm.result_len() >>> 0,
 		).slice();
 		if (status !== 0) {
 			throw new Error(new TextDecoder().decode(result));
@@ -189,32 +301,25 @@ export class PcodecCodec<D extends DataType> {
 	#dtypeCode: number;
 	#TypedArray: NumericArrayConstructor;
 	#shape: number[];
-	#stride: number[];
-	#config: Required<Omit<PcodecConfig, "delta_encoding_order">> & {
-		delta_encoding_order: number | null;
-	};
+	#size: number;
+	#config: PcodecConfig;
 
 	constructor(
 		configuration: PcodecConfig | undefined,
 		meta: { dataType: D; shape: number[] },
 	) {
-		if (!(meta.dataType in DTYPE_CODES)) {
+		if (!Object.keys(DTYPE_CODES).includes(meta.dataType)) {
 			throw new InvalidMetadataError(
 				`pcodec does not support data type "${meta.dataType}" (supported: ${Object.keys(DTYPE_CODES).join(", ")})`,
 			);
 		}
 		this.#dtypeCode = DTYPE_CODES[meta.dataType as PcodecDataType];
 		this.#TypedArray = getConstructor(meta.dataType as PcodecDataType);
-		this.#shape = meta.shape;
-		this.#stride = getStrides(meta.shape);
-		this.#config = {
-			level: configuration?.level ?? DEFAULT_LEVEL,
-			mode_spec: configuration?.mode_spec ?? "auto",
-			delta_spec: configuration?.delta_spec ?? "auto",
-			paging_spec: configuration?.paging_spec ?? "equal_pages_up_to",
-			delta_encoding_order: configuration?.delta_encoding_order ?? null,
-			equal_pages_up_to: configuration?.equal_pages_up_to ?? DEFAULT_MAX_PAGE_N,
-		};
+		// a copy: zarrita passes the array's own chunk shape
+		this.#shape = [...meta.shape];
+		this.#size = meta.shape.reduce((a, b) => a * b, 1);
+		// checked in `encode`: reading does not need the options
+		this.#config = { ...configuration };
 	}
 
 	// `unknown` is the configuration type zarrita's registry passes
@@ -226,68 +331,82 @@ export class PcodecCodec<D extends DataType> {
 	}
 
 	async decode(bytes: Uint8Array): Promise<Chunk<D>> {
-		let wasm = await getInstance();
-		let out = call(wasm, bytes, (ptr, len) =>
-			wasm.decompress(this.#dtypeCode, ptr, len),
-		);
-		let n = this.#shape.reduce((a, b) => a * b, 1);
-		let size = this.#TypedArray.BYTES_PER_ELEMENT;
-		if (out.byteLength !== n * size) {
+		let n = this.#size;
+		if (n * this.#TypedArray.BYTES_PER_ELEMENT > MAX_WASM_BYTES) {
 			throw new Error(
-				`pcodec: decoded ${out.byteLength / size} values, the chunk holds ${n}`,
+				`pcodec: a chunk of ${n} values is too large for WebAssembly memory`,
 			);
 		}
+		let wasm = await getInstance();
+		let out = call(wasm, bytes, (ptr, len) =>
+			wasm.decompress(this.#dtypeCode, ptr, len, n),
+		);
+		// new arrays for every chunk, so a caller that edits them does not change later reads
 		return {
 			data: new this.#TypedArray(
 				out.buffer,
 				out.byteOffset,
 				n,
 			) as unknown as Chunk<D>["data"],
-			shape: this.#shape,
-			stride: this.#stride,
+			shape: [...this.#shape],
+			stride: getStrides(this.#shape),
 		};
 	}
 
+	/**
+	 * Compresses the values in the order they have in memory. The format does not record that
+	 * order, and `decode` returns C order, so a chunk in another order needs a `transpose` codec
+	 * in front of this one.
+	 */
 	async encode(chunk: Chunk<D>): Promise<Uint8Array> {
+		let options = getWriteOptions(this.#config);
+		let input = this.#getInput(chunk);
 		let wasm = await getInstance();
-		let { level, mode_spec, paging_spec, equal_pages_up_to } = this.#config;
-		let { delta_spec, delta_encoding_order } = this.#config;
-		if (paging_spec !== "equal_pages_up_to") {
-			throw new InvalidMetadataError(
-				`pcodec: unsupported paging_spec "${paging_spec}"`,
-			);
-		}
-		// numcodecs: an explicit order with delta_spec "auto" means try_consecutive (backwards compatibility)
-		if (delta_encoding_order !== null && delta_spec === "auto") {
-			delta_spec = "try_consecutive";
-		} else if (
-			delta_encoding_order !== null &&
-			delta_spec !== "try_consecutive"
-		) {
-			throw new InvalidMetadataError(
-				"pcodec: delta_encoding_order can only be set for delta_spec 'try_consecutive'",
-			);
-		}
-		let delta = DELTA_CODES[delta_spec];
-		let mode = MODE_CODES[mode_spec];
-		if (delta === undefined || mode === undefined) {
-			throw new InvalidMetadataError(
-				`pcodec: unsupported delta_spec "${delta_spec}" or mode_spec "${mode_spec}"`,
-			);
-		}
-		let data = chunk.data as unknown as ArrayBufferView;
-		let input = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
 		return call(wasm, input, (ptr, len) =>
 			wasm.compress(
 				this.#dtypeCode,
-				level,
-				delta,
-				delta_encoding_order ?? 0,
-				mode,
-				equal_pages_up_to,
+				options.level,
+				options.delta,
+				options.deltaOrder,
+				options.mode,
+				options.maxPageN,
 				ptr,
 				len,
 			),
 		);
+	}
+
+	/** The bytes of a chunk, after checking that they are the values of one whole chunk. */
+	#getInput({ data, shape, stride }: Chunk<D>): Uint8Array {
+		let values = data as unknown as NumericArray;
+		// the tag, not `instanceof`, so arrays from another realm (an iframe, a vm) are accepted
+		let type = Object.prototype.toString.call(values).slice(8, -1);
+		if (type !== this.#TypedArray.name) {
+			throw new Error(
+				`pcodec: expected the chunk's data in a ${this.#TypedArray.name}, got ${type}`,
+			);
+		}
+		if (
+			shape.length !== this.#shape.length ||
+			shape.some((size, i) => size !== this.#shape[i])
+		) {
+			throw new Error(
+				`pcodec: expected a chunk of shape [${this.#shape}], got [${shape}]`,
+			);
+		}
+		if (values.length !== this.#size) {
+			throw new Error(
+				`pcodec: the chunk has ${values.length} values, its shape [${shape}] needs ${this.#size}`,
+			);
+		}
+		if (
+			stride.length !== shape.length ||
+			(this.#size > 0 && !isPacked(shape, stride))
+		) {
+			throw new Error(
+				`pcodec: the chunk's values must be contiguous, got shape [${shape}] with stride [${stride}]`,
+			);
+		}
+		return new Uint8Array(values.buffer, values.byteOffset, values.byteLength);
 	}
 }
